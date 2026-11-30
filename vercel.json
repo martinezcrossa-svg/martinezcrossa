@@ -1,6 +1,6 @@
 {
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api/$1" },
-    { "source": "/", "destination": "/184.html" }
+    { "source": "/", "destination": "/185.html" }
   ]
 }
