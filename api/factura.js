@@ -5,14 +5,41 @@ function fixPem(pem) {
   return pem.replace(/\\n/g, '\n').trim();
 }
 
+// Conexión con ARCA.
+// Estricto (ARCA_TLS_ESTRICTO=1): verifica que el servidor sea ARCA de verdad y solo baja
+// el nivel de seguridad lo mínimo (SECLEVEL=1) porque ARCA usa claves viejas.
+// Si no está en 1, se conecta como siempre (sin verificar), para no cortar la facturación.
+function tlsOpts(modo) {
+  const estricto = modo ? modo === 'estricto' : process.env.ARCA_TLS_ESTRICTO === '1';
+  if (estricto) {
+    return { rejectUnauthorized: true, secureOptions: constants.SSL_OP_LEGACY_SERVER_CONNECT, ciphers: 'DEFAULT:@SECLEVEL=1' };
+  }
+  return {
+    rejectUnauthorized: false,
+    secureOptions: constants.SSL_OP_LEGACY_SERVER_CONNECT | constants.SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION,
+    ciphers: 'DEFAULT:@SECLEVEL=0'
+  };
+}
+
+// Prueba de conexión (sin permiso de ARCA): pide el WSDL de un servicio
+function probarHost(url, modo) {
+  return new Promise(resolve => {
+    const u = new URL(url);
+    const req = https.request({ hostname: u.hostname, path: u.pathname + u.search, method: 'GET', ...tlsOpts(modo) }, res => {
+      res.resume(); res.on('end', () => resolve({ ok: res.statusCode < 500, status: res.statusCode }));
+    });
+    req.on('error', e => resolve({ ok: false, error: e.code || e.message }));
+    req.setTimeout(15000, () => { req.destroy(); resolve({ ok: false, error: 'Timeout' }); });
+    req.end();
+  });
+}
+
 function soapReq(url, action, body) {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const opts = {
       hostname: u.hostname, path: u.pathname, method: 'POST',
-      rejectUnauthorized: false,
-      secureOptions: constants.SSL_OP_LEGACY_SERVER_CONNECT | constants.SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION,
-      ciphers: 'DEFAULT:@SECLEVEL=0',
+      ...tlsOpts(),
       headers: {
         'Content-Type': 'text/xml; charset=UTF-8',
         'SOAPAction': action,
@@ -31,7 +58,19 @@ function soapReq(url, action, body) {
   });
 }
 
+// Permiso de ARCA (ticket de acceso): dura unas 12 horas. ARCA puede rechazar pedir otro
+// mientras el anterior sigue vigente (alreadyAuthenticated), así que se guarda y se reusa.
+// Se guarda en la memoria de la función: si Vercel la "duerme", al despertar pide uno nuevo.
+const _taCache = {};
 async function getTicket(certPem, keyPem, service) {
+  const c = _taCache[service];
+  if (c && c.vence - Date.now() > 10 * 60 * 1000) return { token: c.token, sign: c.sign };
+  const t = await pedirTicket(certPem, keyPem, service);
+  _taCache[service] = t;
+  return { token: t.token, sign: t.sign };
+}
+
+async function pedirTicket(certPem, keyPem, service) {
   const forge = (await import('node-forge')).default;
   const now = new Date();
   const pad = n => String(n).padStart(2,'0');
@@ -56,8 +95,15 @@ async function getTicket(certPem, keyPem, service) {
   const decoded = resp.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&').replace(/&quot;/g,'"');
   const tok = decoded.match(/<token>([\s\S]*?)<\/token>/);
   const sig = decoded.match(/<sign>([\s\S]*?)<\/sign>/);
-  if (!tok || !sig) throw new Error('WSAA error: ' + resp.substring(0,400));
-  return { token: tok[1].trim(), sign: sig[1].trim() };
+  if (!tok || !sig) {
+    if (/alreadyAuthenticated|ya posee un TA/i.test(decoded)) {
+      throw new Error('ARCA dice que ya hay un permiso vigente que el sistema no tiene guardado (pasa si Vercel reinició la función). Se libera solo en unas horas; si urge, emití desde la web de ARCA.');
+    }
+    throw new Error('WSAA error: ' + resp.substring(0,400));
+  }
+  const ex = decoded.match(/<expirationTime>([\s\S]*?)<\/expirationTime>/);
+  const vence = ex ? Date.parse(ex[1].trim()) : NaN;
+  return { token: tok[1].trim(), sign: sig[1].trim(), vence: isNaN(vence) ? Date.now() + 11 * 3600 * 1000 : vence };
 }
 
 async function getUltimoNro(auth, cuit, ptoVta, tipo) {
@@ -115,12 +161,55 @@ async function consultarPadron(cert, key, cuitRepr, cuitConsulta) {
   };
 }
 
+// ---------- Seguridad ----------
+// Solo atiende a alguien con sesión iniciada en el sistema (login de Supabase)
+// y cuyo mail esté en ALLOWED_EMAILS. El sistema manda su sesión en cada pedido.
+const SUPA_URL = process.env.SUPABASE_URL || 'https://wakuwhjbtwkmrjyslzgr.supabase.co';
+const SUPA_KEY = process.env.SUPABASE_ANON_KEY || 'sb_publishable_deIsBpytobwLx-NuMMl0PA_TrOzYUby';
+
+async function usuarioValido(req) {
+  const permitidos = String(process.env.ALLOWED_EMAILS || '').toLowerCase().split(',').map(x => x.trim()).filter(Boolean);
+  if (!permitidos.length) return { ok: false, error: 'Falta cargar ALLOWED_EMAILS en Vercel' };
+  const h = req.headers['authorization'] || '';
+  const token = h.startsWith('Bearer ') ? h.slice(7) : '';
+  if (!token) return { ok: false, error: 'No autorizado' };
+  try {
+    const r = await fetch(SUPA_URL + '/auth/v1/user', { headers: { apikey: SUPA_KEY, Authorization: 'Bearer ' + token } });
+    if (!r.ok) return { ok: false, error: 'No autorizado' };
+    const u = await r.json();
+    const mail = String(u && u.email || '').toLowerCase();
+    if (!permitidos.includes(mail)) return { ok: false, error: 'No autorizado' };
+    return { ok: true, email: mail };
+  } catch (e) {
+    return { ok: false, error: 'No se pudo verificar la sesión' };
+  }
+}
+
+function origenPermitido(req) {
+  const lista = String(process.env.ALLOWED_ORIGINS || '').split(',').map(x => x.trim().replace(/\/$/, '')).filter(Boolean);
+  const origen = req.headers['origin'];
+  if (!origen) return true;              // pedido sin origen (mismo sitio en algunos navegadores)
+  const host = req.headers['host'];
+  if (host && origen === 'https://' + host) return true;   // el propio sistema
+  return lista.includes(origen);
+}
+
+function vtoCertificado(certPem, forge) {
+  try { return forge.pki.certificateFromPem(certPem).validity.notAfter.toISOString().slice(0, 10); } catch (e) { return null; }
+}
+
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  // Ya no se acepta cualquier sitio: solo el propio sistema (o los de ALLOWED_ORIGINS)
+  if (!origenPermitido(req)) return res.status(403).json({ error: 'Origen no permitido' });
+  const origen = req.headers['origin'];
+  if (origen) { res.setHeader('Access-Control-Allow-Origin', origen); res.setHeader('Vary', 'Origin'); }
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   if (req.method === 'OPTIONS') return res.status(200).end();
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+
+  const quien = await usuarioValido(req);
+  if (!quien.ok) return res.status(401).json({ error: quien.error });
 
   const cert = fixPem(process.env.ARCA_CERT || '');
   const key = fixPem(process.env.ARCA_KEY || '');
@@ -131,7 +220,16 @@ export default async function handler(req, res) {
 
   try {
     const { accion, factura } = req.body || {};
-    if (accion === 'test') return res.status(200).json({ ok: true, cuit, ptoVta, certOk: cert.includes('BEGIN CERTIFICATE'), keyOk: key.includes('BEGIN') });
+    if (accion === 'test') {
+      const forge = (await import('node-forge')).default;
+      const out = { ok: true, cuit, ptoVta, certOk: cert.includes('BEGIN CERTIFICATE'), keyOk: key.includes('BEGIN'), certVence: vtoCertificado(cert, forge), tlsEstricto: process.env.ARCA_TLS_ESTRICTO === '1' };
+      if (req.body && req.body.probarTLS) {
+        const hosts = { wsaa: 'https://wsaa.afip.gov.ar/ws/services/LoginCms?wsdl', wsfe: 'https://servicios1.afip.gov.ar/wsfev1/service.asmx?WSDL' };
+        out.tls = {};
+        for (const k of Object.keys(hosts)) out.tls[k] = { estricto: await probarHost(hosts[k], 'estricto'), comoHoy: await probarHost(hosts[k], 'legacy') };
+      }
+      return res.status(200).json(out);
+    }
     if (accion === 'emitirNC') {
       const auth = await getTicket(cert, key, 'wsfe');
       const ultimoNro = await getUltimoNro(auth, cuit, ptoVta, factura.tipoComprobante);
